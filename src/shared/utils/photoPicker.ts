@@ -1,4 +1,5 @@
 import { Alert } from 'react-native';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 
 import { Translations } from '@shared/i18n/translationKeys';
@@ -26,7 +27,54 @@ type PickOptions = {
   aspect?: [number, number];
 };
 
-const QUALITY = 0.8;
+// Phone cameras hand back 3000-4000px images, and ImagePicker's own
+// `quality` re-encodes them without ever resizing. Measured across the
+// bucket, that left photos averaging 515kB — to fill a deck card about
+// 400px wide, twenty new faces at a time. Shrinking at the source is the
+// only lever that reaches every screen which later renders the photo.
+//
+// 1080px on the LONG edge is still more than the full-screen profile
+// hero can show on any phone, at roughly a quarter of the bytes. The
+// picker stays at full quality on purpose: one lossy step, taken here
+// after the downscale, keeps more detail than two taken either side of
+// it.
+const SOURCE_QUALITY = 1;
+const MAX_EDGE = 1080;
+const COMPRESS = 0.7;
+
+const shrink = async (asset: ImagePicker.ImagePickerAsset | null) => {
+  if (!asset) return null;
+
+  // Already small enough — re-encoding would only throw detail away.
+  const longEdge = Math.max(asset.width, asset.height);
+  if (!longEdge || longEdge <= MAX_EDGE) return asset;
+
+  try {
+    const rendered = await ImageManipulator.manipulate(asset.uri)
+      .resize(
+        asset.width >= asset.height
+          ? { width: MAX_EDGE }
+          : { height: MAX_EDGE },
+      )
+      .renderAsync();
+    const saved = await rendered.saveAsync({
+      compress: COMPRESS,
+      format: SaveFormat.JPEG,
+    });
+    return {
+      ...asset,
+      uri: saved.uri,
+      width: saved.width,
+      height: saved.height,
+      mimeType: 'image/jpeg',
+    };
+  } catch {
+    // Never block someone from adding a photo over a failed
+    // optimisation. The upload path takes the original perfectly well;
+    // it just costs more to serve.
+    return asset;
+  }
+};
 
 const denied = (t: PickOptions['t'], title: string, body: string) => {
   Alert.alert(t(title), t(body));
@@ -50,9 +98,9 @@ const fromCamera = async ({ t, allowsEditing, aspect }: PickOptions) => {
     mediaTypes: 'images',
     allowsEditing,
     aspect,
-    quality: QUALITY,
+    quality: SOURCE_QUALITY,
   });
-  return result.canceled ? null : (result.assets[0] ?? null);
+  return result.canceled ? null : shrink(result.assets[0] ?? null);
 };
 
 const fromLibrary = async ({ t, allowsEditing, aspect }: PickOptions) => {
@@ -69,9 +117,9 @@ const fromLibrary = async ({ t, allowsEditing, aspect }: PickOptions) => {
     mediaTypes: 'images',
     allowsEditing,
     aspect,
-    quality: QUALITY,
+    quality: SOURCE_QUALITY,
   });
-  return result.canceled ? null : (result.assets[0] ?? null);
+  return result.canceled ? null : shrink(result.assets[0] ?? null);
 };
 
 export const pickPhoto = (
